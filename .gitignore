@@ -1,0 +1,6 @@
+/dist/
+*.exe
+*.zip
+*.tar.gz
+*.app/
+.DS_Store
