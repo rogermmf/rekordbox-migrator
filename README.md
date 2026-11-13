@@ -46,9 +46,21 @@ Run the app on the new computer → **Import** tab → pick the backup folder �
   same-named file is replaced.
 - Import refuses to run while rekordbox is open.
 - Nothing is ever deleted — files are only added or overwritten.
-- Mac ↔ Windows moves are supported best-effort: files restore to this OS's equivalent
-  locations, but rekordbox stores absolute paths in its (encrypted) database — use
-  rekordbox's own **Relocate** / missing-file feature afterwards. The app guides you.
+- A safety copy of your current database and settings goes to `~/RekordboxPreRestore_<date>/`
+  before anything is overwritten.
+- **Mac ↔ Windows (or a new username):** files restore to this computer's equivalent locations
+  and rekordbox's own settings are **repaired** to point at them (library folder, recording /
+  sampler folders, Videos ↔ Movies…). Without this, rekordbox fails with *"Unable to use or edit
+  track analysis data"*. Each changed settings file keeps its original as `*.before-pathfix-*`.
+- Streaming tracks (Beatport, TIDAL, SoundCloud…) need nothing. **Local** music files may show as
+  missing after a Mac ↔ Windows move (their paths live in rekordbox's encrypted database) — use
+  rekordbox's **Relocate** / missing-file feature. The app guides you.
+
+## Already moved with 1.0 and seeing "Unable to use or edit track analysis data"?
+
+Close rekordbox, run the app, click **Scan my system** — if your settings still point at the
+old computer it says so and offers **Repair rekordbox settings** (with a preview). Command line:
+`RekordboxMigrator fixpaths --dry-run`, then `RekordboxMigrator fixpaths`.
 
 ## Running it
 
@@ -66,6 +78,7 @@ Go 1.22+:
 go test ./...         # self-test suite (fixtures; never touches your real library)
 ```
 
-Debug helpers: `RekordboxMigrator scan` prints what would be detected; `selftest` runs the test suite; `version` prints the version.
+Debug helpers: `RekordboxMigrator scan` prints what would be detected (and flags settings that point at
+another computer); `fixpaths [--dry-run]` repairs them; `selftest` runs the test suite; `version` prints the version.
 
 MIT License.

@@ -189,6 +189,9 @@ func selftest() int {
 	d, _ := destForMusic(manifestMusic{Mirror: "Volumes/USB/Tracks"}, "darwin", "windows", `C:\Users\x`)
 	check("cross-OS volume falls back to home", strings.Contains(d, "RekordboxMusic"))
 
+	// --- v1.1: cross-OS settings repair, library placement, safety copy ---
+	selftestPathFix(filepath.Join(tmp, "pf"), check)
+
 	fmt.Printf("selftest: %d failure(s)\n", fails)
 	return fails
 }

@@ -247,10 +247,15 @@ and it can't be undone. Music merges into pre-existing folders of the same
 name; nothing already there disappears unless a file with the same name is
 replaced by the backup's copy.
 
-If you moved between Mac and Windows, or your library lived on a drive that
-does not exist on the new computer, rekordbox will list tracks as missing:
-use rekordbox's own "Relocate" / missing-file feature to relink them, and
-check Preferences -> Advanced -> Database if the database folder moved.
+Before overwriting, the Migrator copies your current rekordbox database and
+settings to RekordboxPreRestore_<date> in your home folder.
+
+Moving between Mac and Windows (or to a new username)? The Migrator repairs
+rekordbox's own settings so they point at this computer's folders - without
+that, rekordbox shows "Unable to use or edit track analysis data". Streaming
+tracks (Beatport, TIDAL...) need nothing. LOCAL music files may be listed as
+missing: use rekordbox's own "Relocate" / missing-file feature to relink them,
+and check Preferences -> Advanced -> Database if the database folder moved.
 
 Made with Finessed Rekordbox Migrator - unicornus.ai / finessedhub.com
 `

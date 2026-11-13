@@ -66,9 +66,19 @@ func volumeOK(p, osn string) bool {
 	return true
 }
 
+// isSourceDefaultLib reports whether a backed-up library folder was the source
+// machine's DEFAULT library location (Windows %APPDATA%\Pioneer\rekordbox or
+// macOS ~/Library/Pioneer/rekordbox).
+func isSourceDefaultLib(srcPath, sourceOS, sourceHome string) bool {
+	return sourceHome != "" && norm(srcPath, sourceOS) == norm(defaultLibDirFor(sourceOS, sourceHome), sourceOS)
+}
+
 // destForRoot maps a backed-up core root to where it belongs on THIS machine —
 // always re-derived from the current home/APPDATA, never the old username.
-func destForRoot(r manifestRoot, sourceOS, osn, home, appdata, masterExtDest string) (string, string) {
+// A library that lived in the source's default location goes to THIS
+// machine's default location (so a Windows library lands in
+// ~/Library/Pioneer/rekordbox on a Mac, and vice versa).
+func destForRoot(r manifestRoot, sourceOS, sourceHome, osn, home, appdata, masterExtDest string) (string, string) {
 	pioneer := filepath.Join(appdata, "Pioneer")
 	fallback := func() (string, string) {
 		base := masterExtDest
@@ -83,11 +93,16 @@ func destForRoot(r manifestRoot, sourceOS, osn, home, appdata, masterExtDest str
 	case "settings_agent":
 		return filepath.Join(pioneer, "rekordboxAgent"), ""
 	case "pioneer_lib":
-		if osn != "windows" {
-			return filepath.Join(home, "Library", "Pioneer", "rekordbox"), ""
+		return defaultLibDir(osn, home, appdata), ""
+	case "master_ext":
+		if isSourceDefaultLib(r.SourcePath, sourceOS, sourceHome) {
+			return defaultLibDir(osn, home, appdata), ""
+		}
+		if sourceOS == osn && volumeOK(r.SourcePath, osn) {
+			return r.SourcePath, ""
 		}
 		return fallback()
-	default: // master_ext, analysis_ext — original absolute path when possible
+	default: // analysis_ext — original absolute path when possible
 		if sourceOS == osn && volumeOK(r.SourcePath, osn) {
 			return r.SourcePath, ""
 		}
@@ -180,9 +195,10 @@ func importRB(pkgDir, masterExtDest, osn, home, appdata, restoreTo string, dryRu
 	if crossOS {
 		logln(cb, "")
 		logln(cb, "  NOTE: this backup comes from a different operating system (%s -> %s).", man.SourceOS, osn)
-		logln(cb, "  Files will be restored to this system's equivalent locations, but rekordbox")
-		logln(cb, "  stores absolute track paths inside its database — expect tracks to show as")
-		logln(cb, "  missing until you use rekordbox's Relocate / missing-file feature.")
+		logln(cb, "  Files are restored to this system's equivalent locations and rekordbox's")
+		logln(cb, "  settings are repaired to point at them. Streaming tracks (Beatport, TIDAL…)")
+		logln(cb, "  need nothing; LOCAL music files may show as missing until you use rekordbox's")
+		logln(cb, "  Relocate / missing-file feature (the database stores their old paths).")
 		logln(cb, "")
 	}
 	if !dryRun && rbRunning() {
@@ -199,7 +215,8 @@ func importRB(pkgDir, masterExtDest, osn, home, appdata, restoreTo string, dryRu
 
 	type target struct {
 		root  manifestRoot
-		dest  string
+		dest  string // where files are written (test redirect applied)
+		real  string // the path rekordbox will see on this machine
 		note  string
 		files int
 		bytes int64
@@ -207,9 +224,9 @@ func importRB(pkgDir, masterExtDest, osn, home, appdata, restoreTo string, dryRu
 	var targets []target
 	var totalBytes int64
 	for _, r := range man.Roots {
-		dest, note := destForRoot(r, man.SourceOS, osn, home, appdata, masterExtDest)
-		dest = redirectTo(restoreTo, dest)
-		t := target{root: r, dest: dest, note: note}
+		realDest, note := destForRoot(r, man.SourceOS, man.SourceHome, osn, home, appdata, masterExtDest)
+		dest := redirectTo(restoreTo, realDest)
+		t := target{root: r, dest: dest, real: realDest, note: note}
 		pre := "core/" + r.Key + "/"
 		for name, sz := range entries {
 			if strings.HasPrefix(name, pre) {
@@ -233,6 +250,52 @@ func importRB(pkgDir, masterExtDest, osn, home, appdata, restoreTo string, dryRu
 		dest = redirectTo(restoreTo, dest)
 		mtargets = append(mtargets, mtarget{m: m, src: src, dest: dest, note: note})
 		totalBytes += m.Bytes
+	}
+
+	// Path repair plan: map the source machine's library / settings folders to
+	// where they land here, then home -> home for everything else.
+	pm := newPathMapper(man.SourceOS, osn, man.SourceHome, home)
+	var rb6Dest, agentDest string
+	for _, t := range targets {
+		switch t.root.Key {
+		case "settings_rb6":
+			rb6Dest = t.dest
+			pm.dstRb6 = t.real
+		case "settings_agent":
+			agentDest = t.dest
+			pm.dstAgent = t.real
+		case "pioneer_lib", "master_ext":
+			if _, ok := entries["core/"+t.root.Key+"/master.db"]; ok || pm.dstLib == "" {
+				pm.dstLib = t.real
+			}
+		}
+		pm.addPair(t.root.SourcePath, t.real)
+	}
+	if man.SourceHome != "" && pm.dstLib != "" {
+		pm.addPair(defaultLibDirFor(man.SourceOS, man.SourceHome), pm.dstLib)
+	}
+	needFix := pm.needed()
+	for _, t := range targets {
+		if norm(t.root.SourcePath, man.SourceOS) != norm(t.real, osn) {
+			needFix = true // a folder moved (other OS, other user, or a missing drive)
+		}
+	}
+
+	// Files a restore would overwrite that can't be recreated: copied aside first.
+	critical := map[string][]string{
+		"settings_rb6":   {"rekordbox3.settings"},
+		"settings_agent": {filepath.Join("storage", "options.json")},
+		"pioneer_lib":    {"master.db", "master.db-wal", "master.db-shm", "masterPlaylists6.xml"},
+		"master_ext":     {"master.db", "master.db-wal", "master.db-shm", "masterPlaylists6.xml"},
+	}
+	preDir := redirectTo(restoreTo, filepath.Join(home, "RekordboxPreRestore_"+nowStamp()))
+	var toSave [][2]string
+	for _, t := range targets {
+		for _, rel := range critical[t.root.Key] {
+			if p := filepath.Join(t.dest, rel); isFile(p) {
+				toSave = append(toSave, [2]string{p, filepath.Join(preDir, t.root.Key, rel)})
+			}
+		}
 	}
 
 	if dryRun {
@@ -279,10 +342,30 @@ func importRB(pkgDir, masterExtDest, osn, home, appdata, restoreTo string, dryRu
 				logln(cb, "      NOTE: %s", mt.note)
 			}
 		}
+		if len(toSave) > 0 {
+			logln(cb, "  [safety] %d existing file(s) (database/settings) would first be copied to %s", len(toSave), preDir)
+		}
+		if needFix {
+			changes := previewPathFix(pm, zipPath)
+			logln(cb, "  [settings] %d rekordbox setting(s) would be repaired for this computer:", len(changes))
+			for _, c := range changes {
+				logln(cb, "      %s", describeChange(c))
+			}
+		}
 		cb("@@P@@100")
 		logln(cb, "")
 		logln(cb, "PREVIEW complete. Nothing was changed.")
 		return
+	}
+
+	if len(toSave) > 0 {
+		logln(cb, "  safety copy of %d existing database/settings file(s) -> %s", len(toSave), preDir)
+		for _, s := range toSave {
+			if err := copyFile(s[0], s[1]); err != nil {
+				logln(cb, "ERROR: could not make the safety copy of %s (%v). Nothing was restored.", s[0], err)
+				return
+			}
+		}
 	}
 
 	progReset(totalBytes, cb)
@@ -337,18 +420,76 @@ func importRB(pkgDir, masterExtDest, osn, home, appdata, restoreTo string, dryRu
 			})
 		}
 	}
+	fixErrs := 0
+	if needFix && rb6Dest != "" {
+		cb("@@S@@Repairing rekordbox settings for this computer…")
+		changes, errs := pm.applyPathFix(rb6Dest, agentDest, false)
+		logln(cb, "  repaired %d rekordbox setting(s) that pointed at the old computer:", len(changes))
+		for _, c := range changes {
+			logln(cb, "      %s", describeChange(c))
+		}
+		for _, e := range errs {
+			logln(cb, "  WARNING: %s", e)
+		}
+		fixErrs = len(errs)
+		if len(changes) > 0 {
+			logln(cb, "      (originals kept as *.before-pathfix-*)")
+		}
+	}
 	cb("@@P@@100")
 	logln(cb, "")
 	logln(cb, "DONE. %d file(s) added, %d overwritten, %d skipped. Nothing was deleted.", added, overwritten, skipped)
+	if fixErrs > 0 {
+		logln(cb, "WARNING: some settings could not be repaired — run the scan again and use \"Repair rekordbox settings\".")
+	}
 	guide := []string{
 		"Open rekordbox — if it asks which database/library to use, pick the restored one.",
 		"Library on another drive (e.g. D:\\PIONEER\\Master)? If it was restored elsewhere, set the folder in Preferences > Advanced > Database.",
-		"Moved between Mac and Windows, or drive letters changed? Tracks may show as missing — use rekordbox's Relocate / missing-file feature.",
-		"Streaming services (Beatport, TIDAL, SoundCloud…) may ask you to sign in again.",
+		"Streaming tracks (Beatport, TIDAL, SoundCloud…) need nothing — sign in to the service again if asked.",
+		"Moved between Mac and Windows with LOCAL music files? They may show as missing — use rekordbox's Relocate / missing-file feature.",
+	}
+	if len(toSave) > 0 {
+		guide = append(guide, "Your previous database and settings were saved to "+preDir+" before the restore.")
 	}
 	if b, err := json.Marshal(guide); err == nil {
 		cb("@@POP@@" + string(b))
 	}
+}
+
+// previewPathFix runs the settings repair on the copies inside the backup zip,
+// in memory, so the dry run can list every change without writing anything.
+func previewPathFix(pm *pathMapper, zipPath string) []pathChange {
+	zr, err := zip.OpenReader(zipPath)
+	if err != nil {
+		return nil
+	}
+	defer zr.Close()
+	var out []pathChange
+	for _, f := range zr.File {
+		base := filepath.Base(f.Name)
+		isSettings := strings.HasPrefix(f.Name, "core/settings_rb6/") && !strings.Contains(strings.TrimPrefix(f.Name, "core/settings_rb6/"), "/") &&
+			strings.HasPrefix(base, "rekordbox3") && strings.Contains(base, ".settings") && !strings.Contains(base, ".before-pathfix-")
+		isOpts := f.Name == "core/settings_agent/storage/options.json"
+		if !isSettings && !isOpts {
+			continue
+		}
+		rc, err := f.Open()
+		if err != nil {
+			continue
+		}
+		data, err := io.ReadAll(rc)
+		rc.Close()
+		if err != nil {
+			continue
+		}
+		if isSettings {
+			_, ch := pm.rewriteSettingsXML(data, base)
+			out = append(out, ch...)
+		} else if _, ch, err := pm.rewriteAgentOptions(data, base); err == nil {
+			out = append(out, ch...)
+		}
+	}
+	return out
 }
 
 func itoa(n int) string {

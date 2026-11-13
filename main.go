@@ -5,7 +5,7 @@ import (
 	"os"
 )
 
-const VERSION = "1.0.0"
+const VERSION = "1.1.0"
 
 const TOOL = "Finessed Rekordbox Migrator"
 
@@ -17,6 +17,13 @@ func main() {
 	}
 	if len(args) > 0 && args[0] == "selftest" {
 		os.Exit(selftest())
+	}
+	if len(args) > 0 && args[0] == "fixpaths" {
+		// Repair rekordbox settings that still point at another computer's folders.
+		// `fixpaths --dry-run` lists the changes without writing.
+		home, _ := os.UserHomeDir()
+		dry := len(args) > 1 && args[1] == "--dry-run"
+		os.Exit(fixLivePaths(osName(), home, appDataDir(osName(), home), dry, nil)) // logln already prints
 	}
 	if len(args) > 0 && args[0] == "version" {
 		fmt.Println(TOOL, VERSION)

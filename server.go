@@ -143,7 +143,27 @@ func runUI() {
 		lastAppVer = appVer
 		scanMu.Unlock()
 		writeJSONHTTP(w, map[string]interface{}{"os": osn, "appVer": appVer,
-			"running": rbRunning(), "roots": roots, "warnings": warns})
+			"running": rbRunning(), "roots": roots, "warnings": warns,
+			"pathIssues": len(settingsHealthWarnings(osn, home, appdata)) > 0})
+	})
+	mux.HandleFunc("/api/fixpaths", func(w http.ResponseWriter, r *http.Request) {
+		activeOps.Add(1)
+		defer activeOps.Add(-1)
+		var b struct{ DryRun, Confirm bool }
+		json.NewDecoder(r.Body).Decode(&b)
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		fl, _ := w.(http.Flusher)
+		cb := func(s string) {
+			io.WriteString(w, s+"\n")
+			if fl != nil {
+				fl.Flush()
+			}
+		}
+		if !b.DryRun && !b.Confirm {
+			cb("Please confirm the repair first.")
+			return
+		}
+		fixLivePaths(osn, home, appdata, b.DryRun, cb)
 	})
 	mux.HandleFunc("/api/musicscan/start", func(w http.ResponseWriter, r *http.Request) {
 		scanMu.Lock()
@@ -367,12 +387,13 @@ var CORE=0;
 function fmtBytes(n){n=parseInt(n||0);if(!n)return "0 B";var u=["B","KB","MB","GB","TB"];var i=Math.floor(Math.log(n)/Math.log(1024));return (n/Math.pow(1024,i)).toFixed(i?1:0)+" "+u[i];}
 function musicRow(f){var row=document.createElement("label");row.className="tfold";var cb=document.createElement("input");cb.type="checkbox";cb.checked=true;cb.setAttribute("data-path",f.path);cb.setAttribute("data-bytes",f.bytes||0);cb.setAttribute("data-files",f.files||0);cb.setAttribute("data-loose",f.loose?"1":"0");cb.onchange=recalcTotal;var nm=document.createElement("span");nm.className="nm";nm.textContent=f.path+(f.loose?" (loose files)":"");var sz=document.createElement("span");sz.className="sz";sz.textContent=fmtBytes(f.bytes)+" · "+f.files+" file"+(f.files==1?"":"s");row.appendChild(cb);row.appendChild(nm);row.appendChild(sz);return row;}
 function recalcTotal(){var el=document.getElementById("e_total");if(!el)return;var add=0,k=0;document.querySelectorAll("#e_treebox input:checked").forEach(function(c){add+=parseInt(c.getAttribute("data-bytes")||"0");k++;});el.textContent="Backup size: "+fmtBytes(CORE+add)+" · core "+fmtBytes(CORE)+" + music "+fmtBytes(add)+" ("+k+" folder"+(k==1?"":"s")+")";}
-async function scanCore(){var st=document.getElementById("e_scanstatus");var sb=document.getElementById("e_scan");st.textContent="Scanning… large libraries take a moment.";sb.disabled=true;try{var r=await fetch("/api/scan");var j=await r.json();CORE=0;var box=document.getElementById("e_roots");box.innerHTML="";(j.roots||[]).forEach(function(rt){var row=document.createElement("div");row.className="tfold";var nm=document.createElement("span");nm.className="nm";nm.innerHTML="<b>"+rt.label+"</b><br>"+rt.path+(rt.exists?"":" (not found)");var sz=document.createElement("span");sz.className="sz";sz.textContent=rt.exists?fmtBytes(rt.bytes):"";row.appendChild(nm);row.appendChild(sz);box.appendChild(row);if(rt.exists)CORE+=parseInt(rt.bytes||0);});st.textContent="Done — rekordbox "+(j.appVer||"?")+" · core ≈ "+fmtBytes(CORE)+".";var wv=document.getElementById("e_warn");wv.innerHTML="";(j.warnings||[]).forEach(function(wm){var dw=document.createElement("div");dw.className="warnline";dw.textContent="⚠ "+wm;wv.appendChild(dw);});document.getElementById("e_gate").classList.remove("gated");recalcTotal();await fetch("/api/musicscan/start",{method:"POST",headers:{"Content-Type":"application/json"},body:"{}"});pollMusic();}catch(e){st.textContent="Scan failed: "+e;}sb.disabled=false;}
+async function scanCore(){var st=document.getElementById("e_scanstatus");var sb=document.getElementById("e_scan");st.textContent="Scanning… large libraries take a moment.";sb.disabled=true;try{var r=await fetch("/api/scan");var j=await r.json();CORE=0;var box=document.getElementById("e_roots");box.innerHTML="";(j.roots||[]).forEach(function(rt){var row=document.createElement("div");row.className="tfold";var nm=document.createElement("span");nm.className="nm";nm.innerHTML="<b>"+rt.label+"</b><br>"+rt.path+(rt.exists?"":" (not found)");var sz=document.createElement("span");sz.className="sz";sz.textContent=rt.exists?fmtBytes(rt.bytes):"";row.appendChild(nm);row.appendChild(sz);box.appendChild(row);if(rt.exists)CORE+=parseInt(rt.bytes||0);});st.textContent="Done — rekordbox "+(j.appVer||"?")+" · core ≈ "+fmtBytes(CORE)+".";var wv=document.getElementById("e_warn");wv.innerHTML="";(j.warnings||[]).forEach(function(wm){var dw=document.createElement("div");dw.className="warnline";dw.textContent="⚠ "+wm;wv.appendChild(dw);});if(j.pathIssues){var fx=document.createElement("div");fx.className="row";fx.innerHTML='<button class="sec" onclick="doFix(true)">Preview repair</button><button onclick="doFix(false)">Repair rekordbox settings</button>';wv.appendChild(fx);}document.getElementById("e_gate").classList.remove("gated");recalcTotal();await fetch("/api/musicscan/start",{method:"POST",headers:{"Content-Type":"application/json"},body:"{}"});pollMusic();}catch(e){st.textContent="Scan failed: "+e;}sb.disabled=false;}
 var mTimer=null;
 function pollMusic(){if(mTimer)clearInterval(mTimer);mTimer=setInterval(async function(){try{var r=await fetch("/api/musicscan/status");var j=await r.json();var st=document.getElementById("m_status");if(j.state=="running"){st.textContent="Scanning your music… "+(j.scannedDirs||0)+" folders checked · "+(j.foundFiles||0)+" audio files ("+fmtBytes(j.foundBytes)+") found"+(j.current?" — "+j.current:"");}else if(j.state=="done"){clearInterval(mTimer);mTimer=null;st.textContent="Music scan done — "+(j.foundFiles||0)+" audio files, "+fmtBytes(j.foundBytes)+". Untick anything you do not want.";var box=document.getElementById("e_treebox");box.innerHTML="";(j.folders||[]).forEach(function(f){box.appendChild(musicRow(f));});if(!(j.folders||[]).length)box.textContent="No music files found in the usual places — use Add folder…";recalcTotal();}}catch(e){}},500);}
 function addMusicFolder(){pickFolder(async function(p){var r=await fetch("/api/musicscan/addfolder",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({path:p})});var j=await r.json();if(j.folder){var box=document.getElementById("e_treebox");box.appendChild(musicRow(j.folder));recalcTotal();}});}
 async function streamBar(url,body,barId,fillId){var L=document.getElementById("log");L.textContent="Working…";var bar=document.getElementById(barId),fill=document.getElementById(fillId);bar.style.display="block";fill.style.width="0%";var pctEl=document.getElementById(barId+"_pct"),stEl=document.getElementById(barId+"_stage");if(pctEl){pctEl.style.display="inline";pctEl.textContent="0%";}if(stEl){stEl.style.display="none";stEl.textContent="";}var r=await fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});var rd=r.body.getReader(),dec=new TextDecoder(),bufp="",log="";while(true){var x=await rd.read();if(x.done)break;bufp+=dec.decode(x.value,{stream:true});var lines=bufp.split("\n");bufp=lines.pop();lines.forEach(function(ln){var m=ln.match(/^@@P@@(\d+)$/);if(m){fill.style.width=m[1]+"%";if(pctEl)pctEl.textContent=m[1]+"%";}else{var st=ln.match(/^@@S@@(.*)$/);if(st){if(stEl){stEl.style.display="block";stEl.textContent=st[1];}}else{var pp=ln.match(/^@@POP@@(.*)$/);if(pp){try{showGuidePopup(JSON.parse(pp[1]));}catch(e){}}else{log+=ln+"\n";}}}});L.textContent=log;L.scrollTop=L.scrollHeight;}if(bufp)L.textContent=log+bufp;fill.style.width="100%";if(pctEl)pctEl.textContent="100%";if(stEl)stEl.style.display="none";}
 function doExport(){var music=[];document.querySelectorAll("#e_treebox input:checked").forEach(function(c){music.push({path:c.getAttribute("data-path"),bytes:parseInt(c.getAttribute("data-bytes")||"0"),files:parseInt(c.getAttribute("data-files")||"0"),loose:c.getAttribute("data-loose")=="1"});});streamBar("/api/export",{outDir:gv("e_out"),music:music},"e_bar","e_barfill");}
+function doFix(dry){if(!dry&&!confirm("Repair rekordbox settings now?\n\nrekordbox must be closed. Each changed file keeps its original next to it (*.before-pathfix-*)."))return;streamBar("/api/fixpaths",{dryRun:!!dry,confirm:!dry},"e_bar","e_barfill");}
 function confirmToggle(){document.getElementById("i_go").disabled=!document.getElementById("i_confirm").checked;}
 function doImport(dry){if(!dry&&!document.getElementById("i_confirm").checked)return;streamBar("/api/import",{pkgDir:gv("i_pkg"),masterExtDest:gv("i_ext"),dryRun:!!dry,confirm:document.getElementById("i_confirm").checked},"i_bar","i_barfill");}
 </script></body></html>`

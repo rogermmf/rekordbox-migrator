@@ -184,5 +184,6 @@ func rekordboxRootsFrom(osn, home, appdata string) (roots []RBRoot, appVer strin
 	if !found {
 		warns = append(warns, "no rekordbox installation detected on this computer")
 	}
+	warns = append(warns, settingsHealthWarnings(osn, home, appdata)...)
 	return roots, appVer, warns
 }
