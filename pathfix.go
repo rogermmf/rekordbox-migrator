@@ -42,6 +42,11 @@ type pathMapper struct {
 	dstLib       string       // where master.db lives on this machine (native form)
 	dstRb6       string
 	dstAgent     string
+	// Live repair only: the database is on another folder but the analysis data
+	// (share/) is still in this machine's default library, so pioneerDirectory
+	// pointing at the old default (analysisFrom) goes to analysisDir.
+	analysisFrom string
+	analysisDir  string
 }
 
 // Library keys that must never be left empty or foreign: point them at the restored library.
@@ -227,6 +232,16 @@ func xmlUnescape(s string) string { return html.UnescapeString(s) }
 
 var xmlEscaper = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", `"`, "&quot;")
 
+// hasPair reports whether v sits under a folder with an explicit mapping.
+func (m *pathMapper) hasPair(v string) bool {
+	for _, p := range m.pairs {
+		if _, ok := under(v, p.from, m.srcOS); ok {
+			return true
+		}
+	}
+	return false
+}
+
 // rewriteSettingsXML repairs every path-valued <VALUE name=".." val=".."/> line.
 // Values are XML-unescaped before mapping and re-escaped when changed; lines
 // that need no change come back byte-identical.
@@ -237,10 +252,17 @@ func (m *pathMapper) rewriteSettingsXML(data []byte, file string) ([]byte, []pat
 		key, raw := string(sm[1]), string(sm[2])
 		val := xmlUnescape(raw)
 		nv, changed, drop := m.mapPath(val)
-		// A library key that was foreign always lands on this machine's library,
-		// whether it had no equivalent (drop) or merely re-rooted under home (changed).
-		if (drop || changed) && libKeys[key] && m.dstLib != "" {
+		// A library key must end on a real library folder. The two keys can
+		// legitimately differ (database on one drive, analysis on another), so a
+		// folder the backup restored (an explicit pair) keeps its own mapping, and
+		// so does a re-rooted folder that exists here. Anything else goes to dstLib.
+		if libKeys[key] && m.dstLib != "" &&
+			(drop || (changed && !m.hasPair(val) && !isDir(filepath.FromSlash(nv)))) {
 			nv, drop = render(m.dstLib), false
+			changed = nv != val
+		}
+		if key == "pioneerDirectory" && m.analysisDir != "" && norm(val, m.srcOS) == norm(m.analysisFrom, m.srcOS) {
+			nv, drop = render(m.analysisDir), false
 			changed = nv != val
 		}
 		if drop {
@@ -335,8 +357,21 @@ func (m *pathMapper) rewriteAgentOptions(data []byte, file string) ([]byte, []pa
 			continue
 		}
 		nv, changed, drop := m.mapPath(v)
-		if s, ok := special[k]; ok && isAbsFor(v, m.srcOS) && (drop || changed) {
+		s, ok := special[k]
+		if k == "analysis-data-root-path" && !drop && m.hasPair(v) {
+			ok = false // analysis in a restored folder keeps that folder, even if the database is elsewhere
+		}
+		if ok && isAbsFor(v, m.srcOS) && (drop || changed) {
 			nv, changed, drop = s, s != v, false
+		}
+		if k == "analysis-data-root-path" && m.analysisDir != "" {
+			if rest, in := under(v, m.analysisFrom, m.srcOS); in {
+				nv = render(m.analysisDir)
+				if rest != "" {
+					nv += "/" + rest
+				}
+				changed, drop = nv != v, false
+			}
 		}
 		if drop {
 			changes = append(changes, pathChange{file, k, v, "", true})
@@ -626,6 +661,9 @@ func liveMapper(osn, home, appdata string) (*pathMapper, []foreignItem) {
 	m.dstRb6, m.dstAgent = rb6, agent
 	if srcHome != "" {
 		m.addPair(defaultLibDirFor(other, srcHome), m.dstLib)
+		if def := defaultLibDir(osn, home, appdata); !isDir(filepath.Join(m.dstLib, "share")) && isDir(filepath.Join(def, "share")) {
+			m.analysisFrom, m.analysisDir = defaultLibDirFor(other, srcHome), def
+		}
 		if other == "windows" {
 			m.addPair(joinOS(other, srcHome, "AppData", "Roaming", "Pioneer", "rekordbox6"), rb6)
 			m.addPair(joinOS(other, srcHome, "AppData", "Roaming", "Pioneer", "rekordboxAgent"), agent)

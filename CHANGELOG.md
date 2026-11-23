@@ -15,11 +15,13 @@ Folds in what a real Windows → Mac repair taught, and adds the Mac → Windows
 - **Mac → Windows mapping.** Only real Mac locations count as Mac paths; `/Users/Shared` is never taken for
   the old home; `~/Library` paths are not mapped to a meaningless Windows folder; library keys always point
   at this computer's library; `db-path` uses Windows backslashes.
+- **Library and analysis folders stay separate.** When the database and the analysis data live in
+  different folders, `pioneerDirectory`, `masterDbDirectory` and `options.json` each keep the right one.
 - **Safer writes.** Atomic replace, originals never overwritten, XML and JSON values preserved exactly.
 - **Windows console tool.** `RekordboxFix.exe` is a console build, because the windowed app has no
   input or output when started from a `.bat`. New launchers: `Fix rekordbox.command`, `Fix rekordbox.bat`.
 - **Build.** Uses `lipo` when `makefat` is absent and no longer downloads a tool.
-- Self-test: 257 checks, plus 2 launcher tests. New behaviour was mutation-tested, and an independent
+- Self-test: 271 checks, plus 2 launcher tests. New behaviour was mutation-tested, and an independent
   review with planted faults added the checks for what the suite had missed.
 
 ## 1.1.0 — 2026-11-13
