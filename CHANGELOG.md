@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.2.0 — 2026-11-22
+
+Folds in what a real Windows → Mac repair taught, and adds the Mac → Windows direction.
+**The Windows build has not been run on real Windows.** Its logic is tested through fixtures on a Mac.
+
+- **One repair flow everywhere.** `fixpaths` now previews, asks (`y`/`yes` in any case, or `--yes`), asks
+  rekordbox to quit, applies, re-checks from disk, and prints the healthy line or the exact items left.
+  The app's *Repair rekordbox settings* button and both one-click launchers use the same flow.
+- **Graceful quit.** rekordbox is asked to quit and given 60 seconds. It is never force-closed. If it stays
+  open, nothing is written.
+- **Safer arguments.** An unknown flag now changes nothing. In 1.1.0 a typo such as `--dryrun` applied the repair.
+- **Local API locked to the app's own page.** Exact Host and Origin checks; repair is POST only.
+- **Mac → Windows mapping.** Only real Mac locations count as Mac paths; `/Users/Shared` is never taken for
+  the old home; `~/Library` paths are not mapped to a meaningless Windows folder; library keys always point
+  at this computer's library; `db-path` uses Windows backslashes.
+- **Safer writes.** Atomic replace, originals never overwritten, XML and JSON values preserved exactly.
+- **Windows console tool.** `RekordboxFix.exe` is a console build, because the windowed app has no
+  input or output when started from a `.bat`. New launchers: `Fix rekordbox.command`, `Fix rekordbox.bat`.
+- **Build.** Uses `lipo` when `makefat` is absent and no longer downloads a tool.
+- Self-test: 257 checks, plus 2 launcher tests. New behaviour was mutation-tested, and an independent
+  review with planted faults added the checks for what the suite had missed.
+
 ## 1.1.0 — 2026-11-13
 
 Fixes the Windows → Mac failure "Unable to use or edit track analysis data", seen on a real move:

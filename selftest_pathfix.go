@@ -162,15 +162,18 @@ func selftestPathFix(tmp string, check func(string, bool)) {
 	warns := settingsHealthWarnings("darwin", bhome, bapp)
 	check("health: broken Mac settings are flagged", len(warns) == 1 && strings.Contains(warns[0], "Unable to use or edit track analysis data"))
 	var fl []string
-	fixLivePaths("darwin", bhome, bapp, true, func(s string) { fl = append(fl, s) })
+	rcDry := runFixFlow("darwin", bhome, bapp, fixOpts{DryRun: true}, nil, func(s string) { fl = append(fl, s) })
 	still, _ := os.ReadFile(filepath.Join(brb6, "rekordbox3.settings"))
-	check("fixpaths --dry-run writes nothing", string(still) == winSettings && strings.Contains(strings.Join(fl, "\n"), "Would repair"))
+	check("fixpaths --dry-run writes nothing", rcDry == 0 && string(still) == winSettings && strings.Contains(strings.Join(fl, "\n"), "Would repair"))
 	rbRunning = func() bool { return true }
-	rc := fixLivePaths("darwin", bhome, bapp, false, func(string) {})
+	prevQuit := quitRekordbox
+	quitRekordbox = func() error { return nil } // asks, but rekordbox never closes
+	rc := runFixFlow("darwin", bhome, bapp, fixOpts{Yes: true}, nil, func(string) {})
+	quitRekordbox = prevQuit
 	rbRunning = func() bool { return false }
 	still, _ = os.ReadFile(filepath.Join(brb6, "rekordbox3.settings"))
 	check("fixpaths refuses while rekordbox runs", rc != 0 && string(still) == winSettings)
-	rc = fixLivePaths("darwin", bhome, bapp, false, func(string) {})
+	rc = runFixFlow("darwin", bhome, bapp, fixOpts{Yes: true}, nil, func(string) {})
 	fixed, _ := os.ReadFile(filepath.Join(brb6, "rekordbox3.settings"))
 	fpd, _ := settingVal(fixed, "pioneerDirectory")
 	frec, _ := settingVal(fixed, "RecordSaveDirectory")
@@ -185,7 +188,7 @@ func selftestPathFix(tmp string, check func(string, bool)) {
 	stWrite(filepath.Join(drb6, "rekordbox3.settings"), "<PROPERTIES>\n"+
 		"  <VALUE name=\"masterDbDirectory\" val=\"D:/PIONEER/Master\"/>\n"+
 		"  <VALUE name=\"SamplerSaveDirectory\" val=\"E:/Samples\"/>\n</PROPERTIES>\n")
-	fixLivePaths("darwin", dhome, dapp, false, func(string) {})
+	runFixFlow("darwin", dhome, dapp, fixOpts{Yes: true}, nil, func(string) {})
 	dfixed, _ := os.ReadFile(filepath.Join(drb6, "rekordbox3.settings"))
 	dmd, mdKept := settingVal(dfixed, "masterDbDirectory")
 	_, smpKept := settingVal(dfixed, "SamplerSaveDirectory")

@@ -65,16 +65,78 @@ func watchdog() {
 	}
 }
 
+var fixMu sync.Mutex
+
+// fixpathsHandler runs the same repair flow as `fixpaths` on the command line.
+// POST only (it can change files). The page's Confirm box is the user's "yes";
+// there is no stdin, so without it a real repair never starts.
+func fixpathsHandler(osn, home, appdata string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			http.Error(w, "POST only", http.StatusMethodNotAllowed)
+			return
+		}
+		activeOps.Add(1)
+		defer activeOps.Add(-1)
+		var b struct{ DryRun, Confirm bool }
+		json.NewDecoder(r.Body).Decode(&b)
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		fl, _ := w.(http.Flusher)
+		cb := func(s string) {
+			io.WriteString(w, s+"\n")
+			if fl != nil {
+				fl.Flush()
+			}
+		}
+		if !b.DryRun && !b.Confirm {
+			cb("Please confirm the repair first.")
+			return
+		}
+		fixMu.Lock()
+		defer fixMu.Unlock()
+		runFixFlow(osn, home, appdata, fixOpts{DryRun: b.DryRun, Yes: b.Confirm}, strings.NewReader(""), cb)
+	}
+}
+
+// apiRequestAllowed is the guard for /api/: only the page we served may call
+// it. Host must be the listener's own address (stops DNS rebinding), an Origin
+// header, if sent, must be this page's origin, and a request the browser marks
+// cross-site is refused. A plain GET from the page sends no Origin; a POST sends ours.
+func apiRequestAllowed(addr, host string, h http.Header) bool {
+	if !strings.EqualFold(host, addr) {
+		return false
+	}
+	if vals, present := h["Origin"]; present {
+		for _, v := range vals {
+			if v != "http://"+addr {
+				return false
+			}
+		}
+	}
+	return !strings.EqualFold(h.Get("Sec-Fetch-Site"), "cross-site")
+}
+
+// guardAPI wraps the whole mux: /api/ requests must pass apiRequestAllowed (403 otherwise).
+func guardAPI(addr string, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") && !apiRequestAllowed(addr, r.Host, r.Header) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 var scanMu sync.Mutex
 
 var lastRoots []RBRoot
 
 var lastAppVer string
 
-func runUI() {
-	home, _ := os.UserHomeDir()
-	osn := osName()
-	appdata := appDataDir(osn, home)
+// appHandler is the whole web app: every route, wrapped in the /api/ guard.
+// addr is the listener's own address ("127.0.0.1:port").
+func appHandler(osn, home, appdata, addr string) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/assets/finessed.png", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "image/png")
@@ -146,25 +208,7 @@ func runUI() {
 			"running": rbRunning(), "roots": roots, "warnings": warns,
 			"pathIssues": len(settingsHealthWarnings(osn, home, appdata)) > 0})
 	})
-	mux.HandleFunc("/api/fixpaths", func(w http.ResponseWriter, r *http.Request) {
-		activeOps.Add(1)
-		defer activeOps.Add(-1)
-		var b struct{ DryRun, Confirm bool }
-		json.NewDecoder(r.Body).Decode(&b)
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		fl, _ := w.(http.Flusher)
-		cb := func(s string) {
-			io.WriteString(w, s+"\n")
-			if fl != nil {
-				fl.Flush()
-			}
-		}
-		if !b.DryRun && !b.Confirm {
-			cb("Please confirm the repair first.")
-			return
-		}
-		fixLivePaths(osn, home, appdata, b.DryRun, cb)
-	})
+	mux.HandleFunc("/api/fixpaths", fixpathsHandler(osn, home, appdata))
 	mux.HandleFunc("/api/musicscan/start", func(w http.ResponseWriter, r *http.Request) {
 		scanMu.Lock()
 		excl := []string{}
@@ -265,6 +309,13 @@ func runUI() {
 		}
 		importRB(b.PkgDir, b.MasterExtDest, osn, home, appdata, "", b.DryRun, cb)
 	})
+	return guardAPI(addr, mux)
+}
+
+func runUI() {
+	home, _ := os.UserHomeDir()
+	osn := osName()
+	appdata := appDataDir(osn, home)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		fmt.Println("cannot start:", err)
@@ -274,7 +325,7 @@ func runUI() {
 	fmt.Println(TOOL, VERSION, "running at", url)
 	go watchdog()
 	openBrowser(url)
-	http.Serve(ln, mux)
+	http.Serve(ln, appHandler(osn, home, appdata, ln.Addr().String()))
 }
 
 const indexHTML = `<!doctype html><html><head><meta charset="utf-8"><title>Rekordbox Migrator</title><link rel="icon" type="image/png" href="/assets/unicornus.png">
@@ -393,7 +444,7 @@ function pollMusic(){if(mTimer)clearInterval(mTimer);mTimer=setInterval(async fu
 function addMusicFolder(){pickFolder(async function(p){var r=await fetch("/api/musicscan/addfolder",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({path:p})});var j=await r.json();if(j.folder){var box=document.getElementById("e_treebox");box.appendChild(musicRow(j.folder));recalcTotal();}});}
 async function streamBar(url,body,barId,fillId){var L=document.getElementById("log");L.textContent="Working…";var bar=document.getElementById(barId),fill=document.getElementById(fillId);bar.style.display="block";fill.style.width="0%";var pctEl=document.getElementById(barId+"_pct"),stEl=document.getElementById(barId+"_stage");if(pctEl){pctEl.style.display="inline";pctEl.textContent="0%";}if(stEl){stEl.style.display="none";stEl.textContent="";}var r=await fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});var rd=r.body.getReader(),dec=new TextDecoder(),bufp="",log="";while(true){var x=await rd.read();if(x.done)break;bufp+=dec.decode(x.value,{stream:true});var lines=bufp.split("\n");bufp=lines.pop();lines.forEach(function(ln){var m=ln.match(/^@@P@@(\d+)$/);if(m){fill.style.width=m[1]+"%";if(pctEl)pctEl.textContent=m[1]+"%";}else{var st=ln.match(/^@@S@@(.*)$/);if(st){if(stEl){stEl.style.display="block";stEl.textContent=st[1];}}else{var pp=ln.match(/^@@POP@@(.*)$/);if(pp){try{showGuidePopup(JSON.parse(pp[1]));}catch(e){}}else{log+=ln+"\n";}}}});L.textContent=log;L.scrollTop=L.scrollHeight;}if(bufp)L.textContent=log+bufp;fill.style.width="100%";if(pctEl)pctEl.textContent="100%";if(stEl)stEl.style.display="none";}
 function doExport(){var music=[];document.querySelectorAll("#e_treebox input:checked").forEach(function(c){music.push({path:c.getAttribute("data-path"),bytes:parseInt(c.getAttribute("data-bytes")||"0"),files:parseInt(c.getAttribute("data-files")||"0"),loose:c.getAttribute("data-loose")=="1"});});streamBar("/api/export",{outDir:gv("e_out"),music:music},"e_bar","e_barfill");}
-function doFix(dry){if(!dry&&!confirm("Repair rekordbox settings now?\n\nrekordbox must be closed. Each changed file keeps its original next to it (*.before-pathfix-*)."))return;streamBar("/api/fixpaths",{dryRun:!!dry,confirm:!dry},"e_bar","e_barfill");}
+function doFix(dry){if(!dry&&!confirm("Repair rekordbox settings now?\n\nThis app will ask rekordbox to quit. Save your work in rekordbox first, and answer any save question it shows.\n\nEach changed file keeps its original next to it (*.before-pathfix-*)."))return;streamBar("/api/fixpaths",{dryRun:!!dry,confirm:!dry},"e_bar","e_barfill");}
 function confirmToggle(){document.getElementById("i_go").disabled=!document.getElementById("i_confirm").checked;}
 function doImport(dry){if(!dry&&!document.getElementById("i_confirm").checked)return;streamBar("/api/import",{pkgDir:gv("i_pkg"),masterExtDest:gv("i_ext"),dryRun:!!dry,confirm:document.getElementById("i_confirm").checked},"i_bar","i_barfill");}
 </script></body></html>`

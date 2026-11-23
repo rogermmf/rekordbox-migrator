@@ -56,16 +56,32 @@ Run the app on the new computer → **Import** tab → pick the backup folder �
   missing after a Mac ↔ Windows move (their paths live in rekordbox's encrypted database) — use
   rekordbox's **Relocate** / missing-file feature. The app guides you.
 
-## Already moved with 1.0 and seeing "Unable to use or edit track analysis data"?
+## Seeing "Unable to use or edit track analysis data" after a move?
 
-Close rekordbox, run the app, click **Scan my system** — if your settings still point at the
-old computer it says so and offers **Repair rekordbox settings** (with a preview). Command line:
-`RekordboxMigrator fixpaths --dry-run`, then `RekordboxMigrator fixpaths`.
+Your rekordbox settings still point at the other computer. Save your work, then use any of these:
+
+- **One click:** `Fix rekordbox.command` (Mac) or `Fix rekordbox.bat` (Windows).
+- **In the app:** **Scan my system** → **Repair rekordbox settings**.
+- **Command line:** `RekordboxMigrator fixpaths` (on Windows, `RekordboxFix.exe fixpaths`).
+  Add `--dry-run` to only preview, or `--yes` to skip the question.
+
+It shows every change, asks first, asks rekordbox to quit (never forces it), applies the repair, and
+checks the result. Each changed file keeps its original as `*.before-pathfix-*`.
+
+> **Not yet run on real Windows.** The Mac → Windows repair is tested through fixtures on a Mac only.
+> The Windows → Mac repair has worked on a real Mac.
 
 ## Running it
 
-- **Windows:** double-click `RekordboxMigrator-win.exe` (SmartScreen → *More info → Run anyway*; unsigned).
-- **macOS:** expand `RekordboxMigrator-mac.tar.gz`, right-click `RekordboxMigrator.app` → **Open** (unsigned).
+The app is not notarized by Apple or signed for Windows, so both systems warn you the first time.
+
+**macOS** says Apple could not verify the app. Two ways past it:
+
+1. In Terminal, type `xattr -dr com.apple.quarantine ` (with the trailing space), drag the unzipped
+   folder onto the window, and press Return. Then double-click the app or script.
+2. Or try to open it once, then go to **System Settings → Privacy & Security** and click **Open Anyway**.
+
+**Windows** SmartScreen says *Windows protected your PC*. Click **More info → Run anyway**.
 
 Close rekordbox before exporting or importing.
 
@@ -74,11 +90,11 @@ Close rekordbox before exporting or importing.
 Go 1.22+:
 
 ```
-./scripts/build.sh    # → dist/RekordboxMigrator-win.exe + dist/RekordboxMigrator-mac.tar.gz
+./scripts/build.sh    # → dist/RekordboxMigrator-win.exe, dist/RekordboxFix.exe, dist/RekordboxMigrator-mac.tar.gz
 go test ./...         # self-test suite (fixtures; never touches your real library)
 ```
 
 Debug helpers: `RekordboxMigrator scan` prints what would be detected (and flags settings that point at
-another computer); `fixpaths [--dry-run]` repairs them; `selftest` runs the test suite; `version` prints the version.
+another computer); `fixpaths [--dry-run] [--yes]` repairs them; `selftest` runs the test suite; `version` prints the version.
 
 MIT License.

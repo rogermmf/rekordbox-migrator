@@ -6,20 +6,25 @@ package main
 // absolute folder paths. Restored verbatim from Windows onto a Mac, they keep
 // values like pioneerDirectory = "C:/Users/<you>/AppData/Roaming/Pioneer/rekordbox",
 // and rekordbox then fails with "Unable to use or edit track analysis data".
-// (Observed on a real Windows -> Mac move, 2026-11-13.)
+// (Observed on a real Windows -> Mac move, 2026-11-13.) The reverse move
+// (Mac -> Windows) breaks the same way with /Users/<you>/Library/... values.
 //
 // The mapping below mirrors what rekordbox itself writes on a fresh install:
 //   <src library dir>        -> <dst library dir>
 //   <src rekordbox6 / Agent> -> <dst rekordbox6 / Agent>
 //   <src home>/Videos/...    -> <dst home>/Movies/...   (and back)
 //   <src home>/...           -> <dst home>/...
-// A path from the other OS that can't be mapped (e.g. "D:/..." on a Mac) is
-// removed from the file so rekordbox falls back to its default for that key —
-// except the two library keys, which are pointed at the restored library.
+// A path from the other OS that can't be mapped (e.g. "D:/..." on a Mac, or
+// anything under the old home's Library / AppData) is removed from the file so
+// rekordbox falls back to its default for that key — except the two library
+// keys, which are pointed at the restored library.
 // The original file is always kept next to the new one (*.before-pathfix-*).
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
+	"html"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -47,6 +52,14 @@ var homeRenames = map[string]map[string]string{
 	"windows>darwin": {"videos": "Movies"},
 	"darwin>windows": {"movies": "Videos"},
 }
+
+// The per-user system folder of each OS. Cross-OS, a path under it has no
+// equivalent on the other OS (rekordbox's own files live in explicit pairs).
+var systemDirs = map[string]string{"darwin": "Library", "windows": "AppData"}
+
+// A "/"-leading value only counts as a Mac path when it starts at one of the
+// top-level folders macOS really has. Anything else ("/Reverb/Room") is not a path.
+var macRoots = []string{"/Users/", "/Volumes/", "/Applications/", "/Library/", "/System/", "/private/", "/opt/", "/tmp/"}
 
 func defaultLibDir(osn, home, appdata string) string {
 	if osn == "windows" {
@@ -77,12 +90,27 @@ func joinOS(osn string, base string, parts ...string) string {
 	return out
 }
 
-// isAbsFor reports whether p is an absolute path in osn's syntax.
+// isAbsFor reports whether p is a path of the machine whose syntax is osn
+// (used to recognise paths that came from the SOURCE machine).
 func isAbsFor(p, osn string) bool {
 	if osn == "windows" {
 		return (len(p) >= 3 && p[1] == ':' && (p[2] == '/' || p[2] == '\\') &&
 			((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z'))) ||
 			strings.HasPrefix(p, `\\`)
+	}
+	for _, r := range macRoots {
+		if strings.HasPrefix(p, r) || p == strings.TrimRight(r, "/") {
+			return true
+		}
+	}
+	return false
+}
+
+// isNativeAbs reports whether p is an absolute path on THIS kind of machine
+// (any "/" path counts on a Mac; this is about reading, not about foreignness).
+func isNativeAbs(p, osn string) bool {
+	if osn == "windows" {
+		return isAbsFor(p, "windows")
 	}
 	return strings.HasPrefix(p, "/")
 }
@@ -101,20 +129,35 @@ func norm(p, osn string) string {
 // (forward slashes on both — rekordbox's own convention in its settings).
 func render(p string) string { return strings.ReplaceAll(p, `\`, "/") }
 
+func pathSegs(p string) []string {
+	s := strings.TrimRight(strings.ReplaceAll(p, `\`, "/"), "/")
+	if s == "" {
+		return nil
+	}
+	return strings.Split(s, "/")
+}
+
+func segEqual(a, b, osn string) bool {
+	if osn == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
 // under returns the remainder of p below prefix (in srcOS terms), or ok=false.
+// It walks path segments: lower-casing a whole string can change its byte
+// length (e.g. "İ"), so offsets taken from a folded copy are never trusted.
 func under(p, prefix, osn string) (rest string, ok bool) {
-	np, nf := norm(p, osn), norm(prefix, osn)
-	if nf == "" {
+	ps, fs := pathSegs(p), pathSegs(prefix)
+	if len(fs) == 0 || len(ps) < len(fs) {
 		return "", false
 	}
-	if np == nf {
-		return "", true
+	for i := range fs {
+		if !segEqual(ps[i], fs[i], osn) {
+			return "", false
+		}
 	}
-	if strings.HasPrefix(np, nf+"/") {
-		raw := strings.ReplaceAll(p, `\`, "/")
-		return strings.TrimLeft(raw[len(nf):], "/"), true
-	}
-	return "", false
+	return strings.TrimLeft(strings.Join(ps[len(fs):], "/"), "/"), true
 }
 
 func newPathMapper(srcOS, dstOS, srcHome, dstHome string) *pathMapper {
@@ -150,8 +193,11 @@ func (m *pathMapper) mapPath(v string) (string, bool, bool) {
 		}
 	}
 	if rest, ok := under(v, m.srcHome, m.srcOS); ok && m.srcHome != "" {
+		parts := strings.SplitN(rest, "/", 2)
+		if m.srcOS != m.dstOS && rest != "" && strings.EqualFold(parts[0], systemDirs[m.srcOS]) {
+			return v, false, true // <old home>/Library or /AppData: no equivalent on the other OS
+		}
 		if rest != "" {
-			parts := strings.SplitN(rest, "/", 2)
 			if rn, ok := homeRenames[m.srcOS+">"+m.dstOS][strings.ToLower(parts[0])]; ok {
 				parts[0] = rn
 			}
@@ -176,15 +222,26 @@ type pathChange struct {
 
 var settingsValueRE = regexp.MustCompile(`(?m)^[ \t]*<VALUE\s+name="([^"]+)"\s+val="([^"]*)"\s*/>[ \t]*\r?\n?`)
 
+// xmlUnescape decodes a val="..." attribute (&amp; &lt; &gt; &quot; &apos; and numeric references).
+func xmlUnescape(s string) string { return html.UnescapeString(s) }
+
+var xmlEscaper = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", `"`, "&quot;")
+
 // rewriteSettingsXML repairs every path-valued <VALUE name=".." val=".."/> line.
+// Values are XML-unescaped before mapping and re-escaped when changed; lines
+// that need no change come back byte-identical.
 func (m *pathMapper) rewriteSettingsXML(data []byte, file string) ([]byte, []pathChange) {
 	var changes []pathChange
 	out := settingsValueRE.ReplaceAllFunc(data, func(line []byte) []byte {
 		sm := settingsValueRE.FindSubmatch(line)
-		key, val := string(sm[1]), string(sm[2])
+		key, raw := string(sm[1]), string(sm[2])
+		val := xmlUnescape(raw)
 		nv, changed, drop := m.mapPath(val)
-		if drop && libKeys[key] && m.dstLib != "" {
-			nv, changed, drop = render(m.dstLib), true, false
+		// A library key that was foreign always lands on this machine's library,
+		// whether it had no equivalent (drop) or merely re-rooted under home (changed).
+		if (drop || changed) && libKeys[key] && m.dstLib != "" {
+			nv, drop = render(m.dstLib), false
+			changed = nv != val
 		}
 		if drop {
 			changes = append(changes, pathChange{file, key, val, "", true})
@@ -194,20 +251,66 @@ func (m *pathMapper) rewriteSettingsXML(data []byte, file string) ([]byte, []pat
 			return line
 		}
 		changes = append(changes, pathChange{file, key, val, nv, false})
-		return []byte(strings.Replace(string(line), `val="`+val+`"`, `val="`+nv+`"`, 1))
+		return []byte(strings.Replace(string(line), `val="`+raw+`"`, `val="`+xmlEscaper.Replace(nv)+`"`, 1))
 	})
 	return out, changes
+}
+
+// locateOptions finds the byte range of the top-level "options" value, so the
+// rest of options.json (other keys, their order, spacing) is never re-encoded.
+func locateOptions(data []byte) (start, end int, found bool, err error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	t, err := dec.Token()
+	if err != nil {
+		return 0, 0, false, err
+	}
+	if d, ok := t.(json.Delim); !ok || d != '{' {
+		return 0, 0, false, fmt.Errorf("not a JSON object")
+	}
+	for dec.More() {
+		kt, err := dec.Token()
+		if err != nil {
+			return 0, 0, false, err
+		}
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			return 0, 0, false, err
+		}
+		if k, _ := kt.(string); k == "options" && !found {
+			end = int(dec.InputOffset())
+			start = end - len(raw)
+			if start < 0 || !bytes.Equal(data[start:end], raw) {
+				return 0, 0, false, fmt.Errorf("cannot locate options")
+			}
+			found = true
+		}
+	}
+	return start, end, found, nil
+}
+
+// optionPairs decodes the [[key, value], ...] array keeping numbers exactly as written.
+func optionPairs(raw []byte) ([][]interface{}, bool) {
+	var pairs [][]interface{}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if dec.Decode(&pairs) != nil {
+		return nil, false
+	}
+	return pairs, true
 }
 
 // rewriteAgentOptions repairs path values in rekordboxAgent/storage/options.json,
 // keeping every other field and the pair order.
 func (m *pathMapper) rewriteAgentOptions(data []byte, file string) ([]byte, []pathChange, error) {
-	var doc map[string]json.RawMessage
-	if err := json.Unmarshal(data, &doc); err != nil {
+	start, end, found, err := locateOptions(data)
+	if err != nil {
 		return data, nil, err
 	}
-	var pairs [][]interface{}
-	if raw, ok := doc["options"]; !ok || json.Unmarshal(raw, &pairs) != nil {
+	if !found {
+		return data, nil, nil
+	}
+	pairs, ok := optionPairs(data[start:end])
+	if !ok {
 		return data, nil, nil
 	}
 	special := map[string]string{}
@@ -219,7 +322,7 @@ func (m *pathMapper) rewriteAgentOptions(data []byte, file string) ([]byte, []pa
 		special["settings-root-path"] = render(m.dstRb6)
 	}
 	var changes []pathChange
-	var kept [][]interface{}
+	kept := make([][]interface{}, 0, len(pairs))
 	for _, pr := range pairs {
 		if len(pr) < 2 {
 			kept = append(kept, pr)
@@ -240,6 +343,9 @@ func (m *pathMapper) rewriteAgentOptions(data []byte, file string) ([]byte, []pa
 			continue
 		}
 		if changed {
+			if k == "db-path" && m.dstOS == "windows" {
+				nv = strings.ReplaceAll(nv, "/", `\`) // rekordbox's own form for this one key on Windows
+			}
 			changes = append(changes, pathChange{file, k, v, nv, false})
 			pr = append([]interface{}{k, nv}, pr[2:]...)
 		}
@@ -248,24 +354,107 @@ func (m *pathMapper) rewriteAgentOptions(data []byte, file string) ([]byte, []pa
 	if len(changes) == 0 {
 		return data, nil, nil
 	}
-	nb, _ := json.Marshal(kept)
-	doc["options"] = nb
-	out, err := json.Marshal(doc)
-	return out, changes, err
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false) // keep & < > as written
+	if err := enc.Encode(kept); err != nil {
+		return data, nil, err
+	}
+	nb := bytes.TrimRight(buf.Bytes(), "\n")
+	out := make([]byte, 0, len(data)+len(nb))
+	out = append(out, data[:start]...)
+	out = append(out, nb...)
+	out = append(out, data[end:]...)
+	return out, changes, nil
 }
 
 // settingsFiles lists the rekordbox settings files inside a rekordbox6 dir
 // (current + rekordbox's own rolling backups), never our .before-pathfix copies.
+// It lists the directory and matches names, so a home folder containing
+// "[" or "*" can't break the lookup.
 func settingsFiles(rb6 string) []string {
-	matches, _ := filepath.Glob(filepath.Join(rb6, "rekordbox3*.settings*"))
+	ents, err := os.ReadDir(rb6)
+	if err != nil {
+		return nil
+	}
 	var out []string
-	for _, p := range matches {
-		if !strings.Contains(filepath.Base(p), ".before-pathfix-") && isFile(p) {
+	for _, e := range ents {
+		name := e.Name()
+		if ok, _ := filepath.Match("rekordbox3*.settings*", name); !ok || strings.Contains(name, ".before-pathfix-") {
+			continue
+		}
+		if p := filepath.Join(rb6, name); isFile(p) {
 			out = append(out, p)
 		}
 	}
 	sort.Strings(out)
 	return out
+}
+
+// Temp files made while writing; the name must never match the settings pattern.
+const atomicTmpPattern = ".rbm-pathfix-*.tmp"
+
+// pathfixStamp names the safety copies; a var so tests can pin it.
+var pathfixStamp = nowStamp
+
+// atomicWrite replaces p with data: temp file in the same folder, then rename.
+// The file mode is kept. A failed write leaves the original untouched.
+func atomicWrite(p string, data []byte, mode os.FileMode) error {
+	f, err := os.CreateTemp(filepath.Dir(p), atomicTmpPattern)
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	fail := func(e error) error { f.Close(); os.Remove(tmp); return e }
+	if _, err := f.Write(data); err != nil {
+		return fail(err)
+	}
+	if err := f.Sync(); err != nil {
+		return fail(err)
+	}
+	if err := f.Chmod(mode); err != nil {
+		return fail(err)
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, p); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+// keepOriginal saves data next to p as <p>.before-pathfix-<stamp>. It never
+// overwrites an existing copy: a taken name gets -2, -3, ... appended.
+func keepOriginal(p string, data []byte, mode os.FileMode, stamp string) error {
+	base := p + ".before-pathfix-" + stamp
+	for i := 1; i < 1000; i++ {
+		name := base
+		if i > 1 {
+			name = fmt.Sprintf("%s-%d", base, i)
+		}
+		f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+		if os.IsExist(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		_, werr := f.Write(data)
+		cerr := f.Close()
+		if werr == nil {
+			werr = cerr
+		}
+		if werr != nil {
+			os.Remove(name)
+			return werr
+		}
+		os.Chmod(name, mode)
+		return nil
+	}
+	return fmt.Errorf("too many saved copies of %s", filepath.Base(p))
 }
 
 // applyPathFix rewrites the settings files under rb6Dir and agentDir.
@@ -274,16 +463,20 @@ func settingsFiles(rb6 string) []string {
 func (m *pathMapper) applyPathFix(rb6Dir, agentDir string, dryRun bool) ([]pathChange, []string) {
 	var all []pathChange
 	var errs []string
-	stamp := nowStamp()
+	stamp := pathfixStamp()
 	write := func(p string, orig, nb []byte) {
 		if dryRun {
 			return
 		}
-		if err := os.WriteFile(p+".before-pathfix-"+stamp, orig, 0644); err != nil {
+		mode := os.FileMode(0644)
+		if fi, err := os.Stat(p); err == nil {
+			mode = fi.Mode().Perm()
+		}
+		if err := keepOriginal(p, orig, mode, stamp); err != nil {
 			errs = append(errs, "could not keep original "+p+": "+err.Error())
 			return
 		}
-		if err := os.WriteFile(p, nb, 0644); err != nil {
+		if err := atomicWrite(p, nb, mode); err != nil {
 			errs = append(errs, "could not write "+p+": "+err.Error())
 		}
 	}
@@ -323,9 +516,71 @@ func describeChange(c pathChange) string {
 var winUserRE = regexp.MustCompile(`(?i)^([a-z]):[/\\]users[/\\]([^/\\]+)`)
 var macUserRE = regexp.MustCompile(`^/Users/([^/]+)`)
 
+// foreignItem is one setting that still points at the other kind of computer.
+type foreignItem struct{ File, Key, Val string }
+
+func (f foreignItem) String() string { return f.File + ": " + f.Key + " = " + f.Val }
+
+// homeOf extracts the user's home folder from a path of the OS `other`.
+// Shared/system accounts are not a person's home and are skipped.
+func homeOf(v, other string) (key, display string) {
+	if other == "windows" {
+		mm := winUserRE.FindStringSubmatch(v)
+		if mm == nil {
+			return "", ""
+		}
+		switch strings.ToLower(mm[2]) {
+		case "public", "default", "all users":
+			return "", ""
+		}
+		display = mm[1] + `:\Users\` + mm[2]
+		return strings.ToLower(display), display
+	}
+	mm := macUserRE.FindStringSubmatch(v)
+	if mm == nil || strings.EqualFold(mm[1], "Shared") || strings.EqualFold(mm[1], "Guest") {
+		return "", ""
+	}
+	display = "/Users/" + mm[1]
+	return display, display
+}
+
+// bestHome picks the old home folder: the one most values live under, ties to
+// the one seen first. Empty when no value names a person's home.
+func bestHome(values []string, other string) string {
+	type tally struct {
+		display string
+		n       int
+	}
+	counts := map[string]*tally{}
+	var order []string
+	for _, v := range values {
+		k, d := homeOf(v, other)
+		if k == "" {
+			continue
+		}
+		if counts[k] == nil {
+			counts[k] = &tally{display: d}
+			order = append(order, k)
+		}
+		counts[k].n++
+	}
+	best := ""
+	for _, k := range order {
+		if best == "" || counts[k].n > counts[best].n {
+			best = k
+		}
+	}
+	if best == "" {
+		return ""
+	}
+	return counts[best].display
+}
+
 // liveMapper infers, from foreign paths found in this machine's settings,
 // how to repair them in place (used by scan warnings and `fixpaths`).
-func liveMapper(osn, home, appdata string) (*pathMapper, []string) {
+// Every settings file (rekordbox's own backups included) and every string
+// value in options.json is read, so the check and the repair always agree.
+func liveMapper(osn, home, appdata string) (*pathMapper, []foreignItem) {
 	pioneer := filepath.Join(appdata, "Pioneer")
 	rb6 := filepath.Join(pioneer, "rekordbox6")
 	agent := filepath.Join(pioneer, "rekordboxAgent")
@@ -333,40 +588,40 @@ func liveMapper(osn, home, appdata string) (*pathMapper, []string) {
 	if osn == "windows" {
 		other = "darwin"
 	}
-	// Find the old home folder from the first foreign path in the settings.
-	srcHome := ""
-	var foreign []string
+	var foreign []foreignItem
+	var foreignVals []string
+	note := func(file, key, v string) {
+		if isAbsFor(v, other) {
+			foreign = append(foreign, foreignItem{file, key, v})
+			foreignVals = append(foreignVals, v)
+		}
+	}
 	for _, p := range settingsFiles(rb6) {
 		data, _ := os.ReadFile(p)
 		for _, sm := range settingsValueRE.FindAllSubmatch(data, -1) {
-			v := string(sm[2])
-			if !isAbsFor(v, other) {
-				continue
-			}
-			if filepath.Base(p) == "rekordbox3.settings" {
-				foreign = append(foreign, string(sm[1])+" = "+v)
-			}
-			if srcHome == "" {
-				if other == "windows" {
-					if mm := winUserRE.FindStringSubmatch(v); mm != nil {
-						srcHome = mm[1] + `:\Users\` + mm[2]
+			note(filepath.Base(p), string(sm[1]), xmlUnescape(string(sm[2])))
+		}
+	}
+	if data, err := os.ReadFile(filepath.Join(agent, "storage", "options.json")); err == nil {
+		if s, e, found, err := locateOptions(data); err == nil && found {
+			if pairs, ok := optionPairs(data[s:e]); ok {
+				for _, pr := range pairs {
+					if len(pr) >= 2 {
+						k, _ := pr[0].(string)
+						if v, isStr := pr[1].(string); isStr {
+							note("options.json", k, v)
+						}
 					}
-				} else if mm := macUserRE.FindStringSubmatch(v); mm != nil {
-					srcHome = "/Users/" + mm[1]
 				}
 			}
 		}
 	}
+	srcHome := bestHome(foreignVals, other)
 	opts := parseAgentOptions(agent)
-	for _, k := range []string{"db-path", "analysis-data-root-path", "settings-root-path"} {
-		if v := opts[k]; isAbsFor(v, other) {
-			foreign = append(foreign, "options.json "+k+" = "+v)
-		}
-	}
 	m := newPathMapper(other, osn, srcHome, home)
 	m.dstLib = defaultLibDir(osn, home, appdata)
-	if dp := opts["db-path"]; dp != "" && isAbsFor(dp, osn) && isFile(filepath.FromSlash(dp)) {
-		m.dstLib = filepath.Dir(filepath.FromSlash(dp))
+	if dp := opts["db-path"]; dp != "" && isNativeAbs(dp, osn) && isFile(filepath.FromSlash(render(dp))) {
+		m.dstLib = filepath.Dir(filepath.FromSlash(render(dp)))
 	}
 	m.dstRb6, m.dstAgent = rb6, agent
 	if srcHome != "" {
@@ -389,43 +644,7 @@ func settingsHealthWarnings(osn, home, appdata string) []string {
 		return nil
 	}
 	osWord := map[string]string{"darwin": "Windows", "windows": "Mac"}[osn]
-	w := []string{"rekordbox settings still point to " + osWord + " folders (" + itoa(len(foreign)) +
-		" setting(s), e.g. " + foreign[0] + "). This is what causes \"Unable to use or edit track analysis data\". " +
-		"Close rekordbox and use \"Repair rekordbox settings\" (or run: RekordboxMigrator fixpaths)."}
-	return w
-}
-
-// fixLivePaths repairs this machine's settings in place (rekordbox must be closed).
-func fixLivePaths(osn, home, appdata string, dryRun bool, cb func(string)) int {
-	m, foreign := liveMapper(osn, home, appdata)
-	if len(foreign) == 0 {
-		logln(cb, "rekordbox settings look healthy — no folders from another computer found.")
-		return 0
-	}
-	if !dryRun && rbRunning() {
-		logln(cb, "ERROR: rekordbox is RUNNING. Close it completely, then repair again.")
-		return 1
-	}
-	if m.srcHome == "" {
-		logln(cb, "NOTE: could not tell the old home folder; paths that can't be mapped will be removed so rekordbox uses its defaults.")
-	}
-	changes, errs := m.applyPathFix(m.dstRb6, m.dstAgent, dryRun)
-	verb := "Repaired"
-	if dryRun {
-		verb = "Would repair"
-	}
-	logln(cb, "%s %d setting(s):", verb, len(changes))
-	for _, c := range changes {
-		logln(cb, "  %s", describeChange(c))
-	}
-	for _, e := range errs {
-		logln(cb, "  WARNING: %s", e)
-	}
-	if !dryRun && len(errs) == 0 {
-		logln(cb, "Originals kept next to each file as *.before-pathfix-*. Open rekordbox now.")
-	}
-	if len(errs) > 0 {
-		return 1
-	}
-	return 0
+	return []string{"rekordbox settings still point to " + osWord + " folders (" + itoa(len(foreign)) +
+		" setting(s), e.g. " + foreign[0].String() + "). This is what causes \"Unable to use or edit track analysis data\". " +
+		"Use \"Repair rekordbox settings\" (or run: RekordboxMigrator fixpaths). The repair asks rekordbox to close first, so save your work."}
 }

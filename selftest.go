@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 func stWrite(p, content string) {
@@ -67,9 +68,15 @@ func selftest() int {
 			fails++
 		}
 	}
-	oldRun := rbRunning
+	// The self-test must never touch a real rekordbox: stub BOTH the "is it
+	// running" check and the "ask it to quit" call before anything runs, and
+	// restore them after. Any quit call a test did not expect is counted.
+	oldRun, oldQuit, oldSleep := rbRunning, quitRekordbox, fixSleep
+	strayQuits := 0
 	rbRunning = func() bool { return false }
-	defer func() { rbRunning = oldRun }()
+	quitRekordbox = func() error { strayQuits++; return fmt.Errorf("selftest: unexpected quit request") }
+	fixSleep = func(time.Duration) {}
+	defer func() { rbRunning, quitRekordbox, fixSleep = oldRun, oldQuit, oldSleep }()
 
 	tmp, _ := os.MkdirTemp("", "rbmself")
 	defer os.RemoveAll(tmp)
@@ -191,6 +198,10 @@ func selftest() int {
 
 	// --- v1.1: cross-OS settings repair, library placement, safety copy ---
 	selftestPathFix(filepath.Join(tmp, "pf"), check)
+
+	// --- v1.2: both directions, the repair flow, the page guard ---
+	selftestFixFlow(filepath.Join(tmp, "ff"), check)
+	check("selftest never asked a real rekordbox to quit", strayQuits == 0)
 
 	fmt.Printf("selftest: %d failure(s)\n", fails)
 	return fails

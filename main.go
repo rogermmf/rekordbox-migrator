@@ -5,7 +5,7 @@ import (
 	"os"
 )
 
-const VERSION = "1.1.0"
+const VERSION = "1.2.0"
 
 const TOOL = "Finessed Rekordbox Migrator"
 
@@ -20,16 +20,56 @@ func main() {
 	}
 	if len(args) > 0 && args[0] == "fixpaths" {
 		// Repair rekordbox settings that still point at another computer's folders.
-		// `fixpaths --dry-run` lists the changes without writing.
+		o, help, err := parseFixArgs(args[1:])
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "error:", err)
+			fmt.Fprint(os.Stderr, fixUsage)
+			os.Exit(2) // nothing was changed
+		}
+		if help {
+			fmt.Print(fixUsage)
+			return
+		}
 		home, _ := os.UserHomeDir()
-		dry := len(args) > 1 && args[1] == "--dry-run"
-		os.Exit(fixLivePaths(osName(), home, appDataDir(osName(), home), dry, nil)) // logln already prints
+		os.Exit(runFixFlow(osName(), home, appDataDir(osName(), home), o, os.Stdin, nil)) // logln already prints
 	}
 	if len(args) > 0 && args[0] == "version" {
 		fmt.Println(TOOL, VERSION)
 		return
 	}
 	runUI()
+}
+
+const fixUsage = `Usage: RekordboxMigrator fixpaths [--dry-run] [--yes] [--help]
+
+  Repairs rekordbox settings that still point at another computer's folders.
+  It shows every change first, then asks before writing anything.
+
+  --dry-run   show the changes and stop; nothing is changed
+  --yes       do not ask for confirmation
+  --help      show this text
+
+  rekordbox is asked to quit (never forced); save your work first.
+  Exit codes: 0 healthy or repaired, 1 failed or items remain, 2 declined or bad option.
+`
+
+// parseFixArgs reads the arguments after "fixpaths". Only --dry-run, --yes and
+// --help exist, in any order; anything else is an error (a typo such as
+// "--dryrun" must never fall through to a real repair).
+func parseFixArgs(args []string) (o fixOpts, help bool, err error) {
+	for _, a := range args {
+		switch a {
+		case "--dry-run":
+			o.DryRun = true
+		case "--yes":
+			o.Yes = true
+		case "--help":
+			help = true
+		default:
+			return fixOpts{}, false, fmt.Errorf("unknown option %q", a)
+		}
+	}
+	return o, help, nil
 }
 
 func cmdScan() {
